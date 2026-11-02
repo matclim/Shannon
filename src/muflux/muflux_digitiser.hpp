@@ -27,6 +27,15 @@
 //     drift distance / v_drift;
 //   - the tubes in dead_channels give no hit;
 //   - an RPC strip fires once per event, whatever the number of tracks;
+//   - RPC strips from the gas (with an RPC strip table, as the legacy
+//     MufluxDigi.py did): aegir records the hits in each station's gas volume
+//     (VSensitive1-5, sensitive volume pattern 'VSensitive'), and every such
+//     hit fires, in each direction, the strip whose centre is nearest to it if
+//     it lies within that strip's half width + rpc_gap_mm / 2 (so the gaps
+//     between the 8.6 mm strips at 10.6 mm pitch count too). Hits in the strip
+//     volumes themselves are then ignored. Without the table, each hit in a
+//     strip volume fires that strip, and a muon crossing a gap between strips
+//     fires none: a fifth of every plane;
 //   - only charged particles make hits. aegir's sd_mode 'crossing' records
 //     every particle entering a volume, neutrinos and photons included; a
 //     neutrino from a pi/K decay flies along its muon through T1/T2 and would
@@ -42,6 +51,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <sstream>
@@ -196,6 +206,110 @@ inline int three_charge(std::int32_t pdg) {
     return sign * q;
 }
 
+/// RPC strip positions, for the strips fired by hits in the stations' gas: per
+/// plane (10 * station + direction; direction 0: horizontal strips, measuring
+/// y, 1: vertical, measuring x), the strips sorted by the coordinate they
+/// measure.
+struct RpcLayout {
+    struct Strip {
+        std::int32_t id = 0;
+        double coord = 0;       ///< mm
+        double half_width = 0;  ///< mm
+    };
+    struct Plane {
+        double z = 0;  ///< mm
+        std::vector<Strip> strips;
+    };
+    std::map<int, Plane> planes;
+    std::map<int, double> station_z;  ///< mean z of the two planes of a station [mm]
+
+    /// The station whose planes are within `tolerance` mm of z, 0 if none.
+    [[nodiscard]] int station_at(double z, double tolerance = 60.) const {
+        for (auto const& [s, zs] : station_z) {
+            if (std::abs(z - zs) < tolerance) {
+                return s;
+            }
+        }
+        return 0;
+    }
+
+    /// The strip of a plane at `coord` (the nearest centre, within its half
+    /// width + gap / 2), 0 if none.
+    [[nodiscard]] std::int32_t strip_at(int station, int direction, double coord,
+                                        double gap) const {
+        auto const it = planes.find(10 * station + direction);
+        if (it == planes.end() || it->second.strips.empty()) {
+            return 0;
+        }
+        auto const& v = it->second.strips;
+        auto const hi = std::ranges::lower_bound(v, coord, {}, &Strip::coord);
+        Strip const* best = nullptr;
+        if (hi != v.end()) {
+            best = &*hi;
+        }
+        if (hi != v.begin()) {
+            auto const lo = std::prev(hi);
+            if (!best || coord - lo->coord < best->coord - coord) {
+                best = &*lo;
+            }
+        }
+        return std::abs(coord - best->coord) <= best->half_width + gap / 2 ? best->id : 0;
+    }
+};
+
+/// RPC strip table (exported from the geometry, e.g. aegir's
+/// dump_rpc_strips.C): one line per strip,
+///   id station direction x y z half_x half_y half_z      (mm, global)
+/// with '#' starting a comment line.
+inline RpcLayout read_rpc_strip_table(std::string const& path) {
+    std::ifstream in{path};
+    if (!in) {
+        throw std::runtime_error("muflux: cannot open RPC strip table '" + path + "'");
+    }
+    RpcLayout layout;
+    std::map<int, std::array<double, 2>> z_sum;  // station -> sum of plane z, planes
+    std::set<std::int32_t> ids;
+    std::string line;
+    int line_number = 0;
+    while (std::getline(in, line)) {
+        ++line_number;
+        auto const first = line.find_first_not_of(" \t");
+        if (first == std::string::npos || line[first] == '#') {
+            continue;
+        }
+        std::istringstream fields{line};
+        std::int32_t id = 0;
+        int station = 0, direction = 0;
+        double x = 0, y = 0, z = 0, hx = 0, hy = 0, hz = 0;
+        fields >> id >> station >> direction >> x >> y >> z >> hx >> hy >> hz;
+        if (!fields || station < 1 || (direction != 0 && direction != 1) ||
+            !ids.insert(id).second) {
+            throw std::runtime_error("muflux: RPC strip table '" + path + "', line " +
+                                     std::to_string(line_number) +
+                                     ": expected 9 numbers, a station >= 1, direction 0 or 1 "
+                                     "and a new id");
+        }
+        auto& plane = layout.planes[10 * station + direction];
+        if (plane.strips.empty()) {
+            plane.z = z;
+            z_sum[station][0] += z;
+            z_sum[station][1] += 1;
+        }
+        plane.strips.push_back(
+            {.id = id, .coord = direction == 0 ? y : x, .half_width = direction == 0 ? hy : hx});
+    }
+    if (layout.planes.empty()) {
+        throw std::runtime_error("muflux: RPC strip table '" + path + "' has no strips");
+    }
+    for (auto& [k, plane] : layout.planes) {
+        std::ranges::sort(plane.strips, {}, &RpcLayout::Strip::coord);
+    }
+    for (auto const& [s, zs] : z_sum) {
+        layout.station_z[s] = zs[0] / zs[1];
+    }
+    return layout;
+}
+
 /// Model parameters, defaults as in the legacy FairShip simulation
 /// (geometry/charm-geometry_config.py, python/MufluxDigi.py).
 struct DigitiserConfig {
@@ -204,6 +318,7 @@ struct DigitiserConfig {
     double dt_efficiency = 1.0;      ///< per tube hit
     double rpc_efficiency = 1.0;     ///< per strip hit
     bool step_segments = true;       ///< hits are steps (sd_mode 'scoring'), else entry points
+    double rpc_gap_mm = 2.0;         ///< between neighbouring strips (gas mode: a strip's reach)
     std::set<std::int32_t> dead_channels{10112001, 20112003, 30002041, 30012026,
                                          30102025, 30112013, 30112018, 40012014};
 };
@@ -236,7 +351,8 @@ struct Counters {
     std::uint64_t rpc_hits = 0;
     std::uint64_t rpc_neutral = 0;
     std::uint64_t rpc_inefficient = 0;
-    std::uint64_t rpc_shared = 0;  ///< further hits on a strip already fired
+    std::uint64_t rpc_shared = 0;   ///< further hits on a strip already fired
+    std::uint64_t rpc_outside = 0;  ///< gas hits beyond the strips (per direction)
 
     Counters& operator+=(Counters const& o) {
         dt_hits += o.dt_hits;
@@ -249,6 +365,7 @@ struct Counters {
         rpc_hits += o.rpc_hits;
         rpc_inefficient += o.rpc_inefficient;
         rpc_shared += o.rpc_shared;
+        rpc_outside += o.rpc_outside;
         return *this;
     }
 };
@@ -271,10 +388,12 @@ constexpr std::int32_t kOtherDetectorId = 99;     // aegir's test_fixture: RPC s
 constexpr double kSaSbBoundaryMm = 700.;          // SA at z = 115 mm, SB at 1363 mm
 
 /// Digitise the hits of one event. `rng` provides uniform53(lo, hi) and
-/// gaussian(mean, sigma).
+/// gaussian(mean, sigma). With `rpc_layout`, RPC strips come from the hits in
+/// the stations' gas, else from the hits in the strip volumes.
 template <typename Rng>
 Digits digitise(std::vector<HitView> const& hits, std::map<std::int32_t, Wire> const& wires,
-                DigitiserConfig const& config, Rng& rng, Counters& counters) {
+                DigitiserConfig const& config, Rng& rng, Counters& counters,
+                RpcLayout const* rpc_layout = nullptr) {
     struct Signal {
         double time;  // hit time + drift time of its closest ionisation
         double dist;  // true distance of that ionisation to the wire
@@ -324,6 +443,40 @@ Digits digitise(std::vector<HitView> const& hits, std::map<std::int32_t, Wire> c
                 }
             }
         } else if (h.detector_id == kOtherDetectorId) {
+            // strip-volume hits carry the strip id (>= 10000); with the layout,
+            // the gas-volume hits (any other id) in a station make the strips
+            int const station =
+                rpc_layout && h.channel < 10000 ? rpc_layout->station_at(h.position[2]) : 0;
+            bool const rpc_hit = station > 0 || h.channel >= 10000 ||
+                                 (h.channel > 0 && h.position[2] > kSaSbBoundaryMm);
+            if (rpc_layout && rpc_hit) {
+                if (station == 0) {
+                    continue;  // a strip volume, or gas outside the stations' planes
+                }
+                if (neutral) {
+                    ++counters.rpc_neutral;
+                    continue;
+                }
+                ++counters.rpc_hits;
+                for (int direction = 0; direction < 2; ++direction) {
+                    double const coord = direction == 0 ? h.position[1] : h.position[0];
+                    auto const id =
+                        rpc_layout->strip_at(station, direction, coord, config.rpc_gap_mm);
+                    if (id == 0) {
+                        ++counters.rpc_outside;
+                        continue;
+                    }
+                    if (config.rpc_efficiency < 1.0 &&
+                        rng.uniform53(0.0, 1.0) >= config.rpc_efficiency) {
+                        ++counters.rpc_inefficient;
+                        continue;
+                    }
+                    if (!strips.try_emplace(id, h.track_id).second) {
+                        ++counters.rpc_shared;
+                    }
+                }
+                continue;
+            }
             if (neutral) {
                 if (h.channel > 0) {
                     ++counters.rpc_neutral;

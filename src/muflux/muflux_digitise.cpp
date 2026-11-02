@@ -20,6 +20,10 @@
 //   dead_channels   drift-tube ids without a hit (default: the legacy simulation's list)
 //   step_segments   true (default): hits are Geant4 steps with an energy deposit (aegir
 //                   sd_mode 'scoring'); false: entry points of tracks (sd_mode 'crossing')
+//   rpc_strip_table RPC strips (id station direction x y z half_x half_y half_z, mm): the
+//                   strips are then fired from the hits in the stations' gas volumes, as in
+//                   the legacy simulation (default: none, strips from the strip volumes)
+//   rpc_gap         between neighbouring RPC strips [mm] (default 2; with rpc_strip_table)
 
 #include "muflux/muflux_digitiser.hpp"
 #include "phlex/core/product_selector.hpp"
@@ -59,11 +63,12 @@ class Summary {
             spdlog::info(
                 "muflux_digitise: {} events; drift tubes: {} hits of charged particles ({} of "
                 "neutral ones dropped), {} in dead channels, {} inefficient, {} later in the same "
-                "tube, {} with the distance set to the gas radius; RPC: {} strip hits ({} neutral "
-                "dropped), {} inefficient, {} on a strip already fired",
+                "tube, {} with the distance set to the gas radius; RPC: {} hits ({} neutral "
+                "dropped), {} inefficient, {} on a strip already fired, {} beyond the strips (gas "
+                "hits, per direction)",
                 events_, total_.dt_hits, total_.dt_neutral, total_.dt_dead, total_.dt_inefficient,
                 total_.dt_later, total_.dt_clipped, total_.rpc_hits, total_.rpc_neutral,
-                total_.rpc_inefficient, total_.rpc_shared);
+                total_.rpc_inefficient, total_.rpc_shared, total_.rpc_outside);
         } catch (...) {
         }
     }
@@ -98,18 +103,27 @@ PHLEX_REGISTER_ALGORITHMS(m, config) {
                                      " is not in the wire table");
         }
     }
+    model.rpc_gap_mm = config.get<double>("rpc_gap", double{model.rpc_gap_mm});
+    std::shared_ptr<mf::RpcLayout const> rpc_layout;
+    auto const rpc_table = config.get<std::string>("rpc_strip_table", std::string{});
+    if (!rpc_table.empty()) {
+        rpc_layout = std::make_shared<mf::RpcLayout const>(mf::read_rpc_strip_table(rpc_table));
+    }
     spdlog::info(
         "muflux_digitise: {} wires, sigma {} mm, {} ns/mm, efficiencies {} (tubes) and {} (RPC), "
-        "{} dead channels, seed {}",
+        "{} dead channels, seed {}; RPC strips {}",
         wires->size(), model.sigma_spatial_mm, model.drift_time_per_mm, model.dt_efficiency,
-        model.rpc_efficiency, model.dead_channels.size(), seed);
+        model.rpc_efficiency, model.dead_channels.size(), seed,
+        rpc_layout ? "from the gas, " + std::to_string(rpc_layout->planes.size()) + " planes in '" +
+                         rpc_table + "'"
+                   : std::string{"from the strip volumes"});
 
     auto const summary = std::make_shared<Summary>();
 
     m.transform(
          "muflux_digitise",
-         [seed, wires, model, summary](data_cell_index const& id,
-                                       std::vector<::SHiP::SimHit> const& sim_hits) {
+         [seed, wires, model, summary, rpc_layout](data_cell_index const& id,
+                                                   std::vector<::SHiP::SimHit> const& sim_hits) {
              std::vector<mf::HitView> hits;
              hits.reserve(sim_hits.size());
              for (auto const& h : sim_hits) {
@@ -124,7 +138,7 @@ PHLEX_REGISTER_ALGORITHMS(m, config) {
              }
              SHiP::random::PhiloxRng rng{seed, muflux_digitise_stream, id.number()};
              mf::Counters counters;
-             auto digits = mf::digitise(hits, *wires, model, rng, counters);
+             auto digits = mf::digitise(hits, *wires, model, rng, counters, rpc_layout.get());
              summary->add(counters);
              return digits;
          },

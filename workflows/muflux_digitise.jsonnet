@@ -13,7 +13,10 @@
 //   out         output file (default 'muflux_digits.root')
 //   seed        RNG seed (default 0)
 //   step_segments  true (default) for aegir sd_mode 'scoring' input, false for 'crossing'
-function(infile, events, wire_table, out='muflux_digits.root', seed=0, step_segments=true)
+//   rpc_strip_table  RPC strip table: strips fired from the hits in the stations' gas, as in
+//               the legacy simulation (default null: from the strip volumes)
+function(infile, events, wire_table, out='muflux_digits.root', seed=0, step_segments=true,
+         rpc_strip_table=null)
   {
     stage: 'digitisation',
     driver: {
@@ -37,6 +40,7 @@ function(infile, events, wire_table, out='muflux_digits.root', seed=0, step_segm
         wire_table: wire_table,
         seed: seed,
         step_segments: step_segments,
+        [if rpc_strip_table != null then 'rpc_strip_table']: rpc_strip_table,
       },
       output: {
         cpp: 'muflux_digits_output',

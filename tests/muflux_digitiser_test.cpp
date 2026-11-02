@@ -270,6 +270,62 @@ int main() {
               "steps: a closer ionisation wins");
     }
 
+    // RPC strips from the gas (with a strip table): station 1, horizontal strips
+    // 10001-10003 at y = 21.2, 10.6, 0 mm and vertical strips 11001-11003 at
+    // x = 21.2, 10.6, 0 mm, 8.6 mm wide (gaps of 2 mm).
+    {
+        auto const strip_table = write_table(
+            "muflux_rpc_strips.txt",
+            "# id station direction x y z half_x half_y half_z\n"
+            "10001 1 0 0 21.2 8784.3 977 4.3 0.01\n10002 1 0 0 10.6 8784.3 977 4.3 0.01\n"
+            "10003 1 0 0 0 8784.3 977 4.3 0.01\n11001 1 1 21.2 194 8792.3 4.3 608 0.01\n"
+            "11002 1 1 10.6 194 8792.3 4.3 608 0.01\n11003 1 1 0 194 8792.3 4.3 608 0.01\n");
+        auto const layout = mf::read_rpc_strip_table(strip_table.string());
+        check(layout.planes.size() == 2 && near(layout.station_z.at(1), 8788.3, 1e-9),
+              "RPC strip table: two planes, station z between them");
+        auto const gas = [](double x, double y, std::int32_t pdg = 13) {
+            return mf::HitView{.detector_id = mf::kOtherDetectorId,
+                               .channel = 1,  // the gas volume's copy number
+                               .track_id = 7,
+                               .pdg_code = pdg,
+                               .position = {x, y, 8788},
+                               .momentum = {0, 0, 10},
+                               .time = 0};
+        };
+        mf::DigitiserConfig gc;
+        mf::Counters k;
+        // x 5.6 is 5.0 from strip 11002 (reach 4.3 + 1) and 5.6 from 11003; y 5.4 is 5.2
+        // from 10002 and 5.4 from 10003
+        auto const dg = mf::digitise({gas(10.6, 21.2),  // on strips 11002 and 10001
+                                      gas(5.6, 5.4),    // in the gaps: 11002 again, 10002
+                                      gas(30, -30),     // beyond the strips in both directions
+                                      gas(0, 0, 22),    // a photon
+                                      {.detector_id = mf::kOtherDetectorId,  // a strip volume
+                                       .channel = 10003,
+                                       .track_id = 7,
+                                       .pdg_code = 13,
+                                       .position = {0, 0, 8784},
+                                       .momentum = {0, 0, 10},
+                                       .time = 0}},
+                                     wires, gc, rng, k, &layout);
+        check(dg.rpc_id == std::vector<std::int32_t>{10001, 10002, 11002},
+              "gas hits fire the nearest strip of each direction, gaps included");
+        check(k.rpc_hits == 3 && k.rpc_outside == 2 && k.rpc_neutral == 1 && k.rpc_shared == 1,
+              "gas hits: counters (outside, neutral, shared)");
+        check(dg.n_sa == 0 && dg.n_sb == 0, "gas hits are not SA/SB");
+        // strip-volume hits as before without the table
+        mf::Counters k0;
+        auto const d0 = mf::digitise({{.detector_id = mf::kOtherDetectorId,
+                                       .channel = 10003,
+                                       .track_id = 7,
+                                       .pdg_code = 13,
+                                       .position = {0, 0, 8784},
+                                       .momentum = {0, 0, 10},
+                                       .time = 0}},
+                                     wires, gc, rng, k0);
+        check(d0.rpc_id == std::vector<std::int32_t>{10003}, "without the table: strip volumes");
+    }
+
     // An unknown channel stops the job.
     {
         bool threw = false;
